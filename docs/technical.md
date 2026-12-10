@@ -79,11 +79,23 @@ With `#channels <= 1`, the AP must operate on the client's channel:
 | Upstream state | AP channel |
 |---|---|
 | Associated, 2.4 GHz | Same channel (`hw_mode=g`, 802.11n) |
-| Associated, 5 GHz, channel permits initiating radiation | Same channel (`hw_mode=a`, 802.11n/ac) |
+| Associated, 5 GHz, channel permits initiating radiation | Same channel (`hw_mode=a`, 802.11n/ac), same width as the client up to 80 MHz (see below) |
 | Associated, 5 GHz, `no IR` or DFS channel | Wi-Fi Direct group owner on another channel (see below); otherwise refuses to start |
 | Not associated | `BAND=2.4` or `auto`: channel 6. `BAND=5`: first permitted of 149, 153, 157, 161, 36, 40, 44, 48 |
 
 `BAND` is ignored while the client is associated; a warning is printed if it conflicts with the upstream band.
+
+### Channel width
+
+A single radio can serve the client and the AP only if one channel contains the other. On 5 GHz, `start`
+therefore reads the client's width and center frequency from `iw dev <wifi> info` and gives the AP the same
+block: 40 MHz (`ht_capab=[HT40+]` or `[HT40-]`, on the side of the client's secondary channel) or 80 MHz
+(`vht_oper_chwidth=1`, `vht_oper_centr_freq_seg0_idx` = the client's center channel). A 160 MHz client gets
+the 80 MHz half that contains the primary channel. Every 20 MHz part of the block must permit initiating
+radiation; otherwise the AP drops to 40 MHz, then 20 MHz. Short guard intervals are added where `iw phy`
+reports them. If hostapd rejects the wider configuration or does not start beaconing, `start` retries at 20 MHz.
+2.4 GHz and an unassociated client always use 20 MHz. The Wi-Fi Direct group owner uses `ht40 vht` and
+falls back to 20 MHz the same way.
 
 The set of channels that permit initiating radiation is not static. On `iwlwifi`, Location Aware Regulatory
 (LAR) updates it at runtime, so a 5 GHz channel that allowed an AP earlier can later be flagged `no IR`. When
@@ -134,10 +146,12 @@ echo 'ACTION=="add", SUBSYSTEM=="net", KERNEL=="ap0", ENV{NM_UNMANAGED}="1"' \
 sudo udevadm control --reload
 
 # Virtual AP interface. Its MAC address is the upstream MAC with the locally administered bit set.
+# start then polls (every 0.1 s, at most 1 s) until NetworkManager lists ap0 as unmanaged.
 sudo iw dev wlo1 interface add ap0 type __ap addr <laa-mac>
 
 sudo ip addr add 192.168.50.1/24 dev ap0
-sudo hostapd -B -P /run/wifi-hotspot/hostapd.pid /run/wifi-hotspot/hostapd.conf   # channel = upstream channel
+# channel = upstream channel, width as described above; start polls (at most 5 s) until ap0 has an ssid
+sudo hostapd -B -P /run/wifi-hotspot/hostapd.pid /run/wifi-hotspot/hostapd.conf
 
 sudo dnsmasq --conf-file=/dev/null --interface=ap0 --bind-interfaces --except-interface=lo \
   --listen-address=192.168.50.1 --dhcp-range=192.168.50.10,192.168.50.100,12h \
@@ -250,11 +264,18 @@ Verified on this configuration:
   received a DHCP lease and had internet access while the laptop stayed connected; `stop` removed the group
   interface, the NetworkManager drop-in, the firewall rules and the wpa_supplicant network entries. A killed
   dnsmasq is reported as interrupted, and `stop` works with an invalid settings file.
+- Version 1.2.0, kernel 7.0.0-48, regular hostapd path: laptop Wi-Fi on 5 GHz channel 36 at 80 MHz, hotspot on
+  the same 80 MHz block (WPA2). 15 cycles of start / restart / stop / stop without a failure: start 0.84 s on
+  average (1.1.0: 4.0 s), restart 0.97 s, stop 0.24 s (1.1.0: 0.7 s); every start reached 80 MHz, and no
+  interface, hostapd or dnsmasq process was left behind. The laptop stayed online throughout. The 20 MHz
+  fallback ran when hostapd rejected the wide configuration. The desktop app and the toggle showed the
+  running hotspot. No client device was connected during these runs.
 
 Not yet verified:
 
 - Connected devices listed in the toggle with real clients
-- Version 1.1.0 on the regular hostapd path (Wi-Fi on a channel that allows an AP): only the Wi-Fi Direct path
-  was exercised after the move to a root-run `_priv` part and `/run/wifi-hotspot`
+- Version 1.2.0 with a client at 40 or 80 MHz (throughput was not measured), and on 2.4 GHz
+- Version 1.2.0 on the Wi-Fi Direct path (its polling interval changed); firewall rule removal after the 1.2.0
+  runs (inspecting iptables needs root)
 - `wpa3` and `wpa2-wpa3`, firewalld, SELinux, distributions other than Ubuntu, GNOME Shell 45 to 49
 - Dependency installation through dnf, pacman and zypper

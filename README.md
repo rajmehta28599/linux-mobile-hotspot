@@ -13,7 +13,8 @@ and your phone, tablet, second laptop or development board connects to it.
 - **Desktop app** with hotspot status, connected devices (name, IP address, signal, data used) and settings.
 - **Command-line tool** for terminals, scripts and headless machines.
 - **Built-in compatibility check** that tells you in seconds whether your Wi-Fi card can do this.
-- WPA2, WPA3 or mixed security, on 2.4 GHz or 5 GHz.
+- WPA2, WPA3 or mixed security, on 2.4 GHz or 5 GHz. On 5 GHz the hotspot uses the same channel width as
+  your Wi-Fi connection (up to 80 MHz), so connected devices get full speed.
 
 Typical uses: getting a phone or tablet online through your laptop, giving a Raspberry Pi or Jetson board
 internet access while you work on it over SSH, or connecting devices that cannot open a Wi-Fi sign-in page
@@ -182,7 +183,8 @@ git pull
 ./install.sh --gnome     # use the same option as when you installed
 ```
 
-Your settings are kept. On GNOME, log out and back in to load the new version of the toggle.
+Your settings are kept. On GNOME, log out and back in to load the new version of the toggle. What changed in
+each version is listed in the [changelog](CHANGELOG.md).
 
 ## Uninstalling
 

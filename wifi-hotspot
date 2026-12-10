@@ -6,7 +6,7 @@
 # https://github.com/rajmehta28599/linux-mobile-hotspot   License: MIT
 set -euo pipefail
 
-VERSION=1.1.0
+VERSION=1.2.0
 SELF_INSTALLED=/usr/local/bin/wifi-hotspot
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/wifi-hotspot"
 SETTINGS="$CONF_DIR/settings"
@@ -65,6 +65,54 @@ channel_flags() {
   channel_line "$1" "$2" | grep -oE 'no IR|radar detection|disabled' | sort -u | tr '\n' ' ' || true
 }
 free_channel() { channel_exists "$1" "$2" && [ -z "$(channel_flags "$1" "$2")" ]; }
+# wait_for <tenths of a second> <command...>: poll until the command succeeds; fails on timeout.
+wait_for() {
+  local n=$1; shift
+  until "$@"; do [ "$n" -gt 0 ] || return 1; n=$((n - 1)); sleep 0.1; done
+}
+iface_beaconing() { local i; i=$(iw dev "$1" info 2>/dev/null) && grep -q '^[[:space:]]*ssid ' <<< "$i"; }
+iface_gone() { [ ! -e "/sys/class/net/$1" ]; }
+# NetworkManager has seen the new AP interface and leaves it alone (or is not running at all).
+nm_released() {
+  [ -e "/sys/class/net/$1" ] || return 1
+  has nmcli && systemctl is-active --quiet NetworkManager 2>/dev/null || return 0
+  nmcli -t -f DEVICE,STATE device 2>/dev/null | grep -qxF "$1:unmanaged"
+}
+# hostapd lines for the widest channel the AP can share with the Wi-Fi connection on 5 GHz: same primary
+# channel, the Wi-Fi's width or narrower (80 MHz at most), every 20 MHz part free for an AP. A single
+# radio can serve both only if one channel contains the other, so the block is derived from the Wi-Fi's.
+# Empty output = 20 MHz. $1 = phy, $2 = Wi-Fi interface, $3 = channel.
+wide_conf() {
+  local phy=$1 ch=$3 width c1 seg off plus c ok ht caps sgi=""
+  [ "$ch" -gt 14 ] || return 0
+  read -r width c1 < <(iw dev "$2" info 2>/dev/null | awk '/channel/{for(i=1;i<=NF;i++){if($i=="width:")w=$(i+1); if($i=="center1:")c=$(i+1)}; print w+0, c+0; exit}') || return 0
+  [ "${width:-0}" -ge 40 ] && [ "${c1:-0}" -gt 5000 ] || return 0
+  seg=$(( (c1 - 5000) / 5 ))
+  if [ "$width" -ge 160 ]; then   # the 80 MHz half that contains the primary channel
+    if [ "$ch" -lt "$seg" ]; then seg=$((seg - 8)); else seg=$((seg + 8)); fi; width=80
+  fi
+  if [ "$width" = 80 ]; then
+    off=$((ch - seg))
+    case "$off" in -6|2) plus=1 ;; -2|6) plus="" ;; *) return 0 ;; esac
+    ok=1; for c in $((seg - 6)) $((seg - 2)) $((seg + 2)) $((seg + 6)); do free_channel "$phy" "$c" || ok=""; done
+    [ -n "$ok" ] || width=40
+  else
+    plus=""; [ "$c1" -gt "$(freq_of_channel "$ch")" ] && plus=1
+  fi
+  if [ -n "$plus" ]; then ht="[HT40+]"; c=$((ch + 4)); else ht="[HT40-]"; c=$((ch - 4)); fi
+  free_channel "$phy" "$c" || return 0
+  # (grep a variable: with pipefail, 'iw ... | grep -q' fails when grep exits early and iw gets SIGPIPE)
+  caps=$(iw phy "$phy" info 2>/dev/null || true)
+  grep -q 'RX HT20 SGI' <<< "$caps" && sgi+="[SHORT-GI-20]"
+  grep -q 'RX HT40 SGI' <<< "$caps" && sgi+="[SHORT-GI-40]"
+  echo "ht_capab=$ht$sgi"
+  if [ "$width" = 80 ]; then
+    echo "vht_oper_chwidth=1"; echo "vht_oper_centr_freq_seg0_idx=$seg"
+    if grep -q 'short GI (80 MHz)' <<< "$caps"; then echo "vht_capab=[SHORT-GI-80]"; fi
+  else
+    echo "vht_oper_chwidth=0"
+  fi
+}
 # Interface combinations of a phy, one per line.
 combos_of() {
   iw phy "$1" info | awk '/valid interface combinations/{f=1;next} f&&/^\t[A-Z]/{f=0} f' | tr -s ' \t\n' ' ' | sed 's/\* #/\n#/g'
@@ -290,7 +338,7 @@ priv_start() {
   mkdir -p -m 755 "$RUN_DIR"; chown root:root "$RUN_DIR"; chmod 755 "$RUN_DIR"
   priv_stop quiet
 
-  local go_net=""
+  local wide=""
   if [ -n "$use_go" ]; then
     go_start "$wifi" "$ch"
   else
@@ -300,29 +348,31 @@ priv_start() {
     if ! grep -qsF "$line" "$rule"; then install -m 644 /dev/stdin "$rule" <<< "$line"; udevadm control --reload; fi
 
     iw dev "$wifi" interface add "$AP_IFACE" type __ap addr "$(ap_mac "$wifi")"
-    sleep 1
+    # Wait until NetworkManager has seen the interface (and, through the udev rule, left it unmanaged).
+    wait_for 10 nm_released "$AP_IFACE" || true
     has nmcli && nmcli device set "$AP_IFACE" managed no >/dev/null 2>&1 || true
-
-    (umask 077
-    {
-      echo "interface=$AP_IFACE"; echo "driver=nl80211"; echo "ssid=$SSID"
-      echo "hw_mode=$mode"; echo "channel=$ch"; echo "ieee80211n=1"
-      [ "$mode" = a ] && echo "ieee80211ac=1"
-      echo "wmm_enabled=1"; echo "auth_algs=1"
-      case "$SECURITY" in
-        open) ;;
-        wpa3) printf '%s\n' wpa=2 wpa_key_mgmt=SAE rsn_pairwise=CCMP ieee80211w=2 sae_pwe=2 "sae_password=$PASSWORD" ;;
-        wpa2-wpa3) printf '%s\n' wpa=2 "wpa_key_mgmt=WPA-PSK SAE" rsn_pairwise=CCMP ieee80211w=1 sae_pwe=2 "wpa_passphrase=$PASSWORD" "sae_password=$PASSWORD" ;;
-        *) printf '%s\n' wpa=2 wpa_key_mgmt=WPA-PSK rsn_pairwise=CCMP "wpa_passphrase=$PASSWORD" ;;
-      esac
-    } > "$RUN_DIR/hostapd.conf")
+    wide=$(wide_conf "$phy" "$wifi" "$ch") || wide=""
   fi
 
   ip addr flush dev "$AP_IFACE"
   ip addr add "$SUBNET.1/24" dev "$AP_IFACE"
   if [ -z "$use_go" ]; then
-    hostapd -B -P "$RUN_DIR/hostapd.pid" "$RUN_DIR/hostapd.conf" >/dev/null || { priv_stop quiet; die "hostapd failed. Debug with: sudo hostapd -d $RUN_DIR/hostapd.conf"; }
-    sleep 2
+    # Try the Wi-Fi's channel width first; if hostapd rejects it or does not come up, retry at 20 MHz.
+    local w out started=""
+    for w in ${wide:+wide} narrow; do
+      [ "$w" = narrow ] && wide=""
+      write_hostapd_conf "$mode" "$ch" "$wide"
+      if out=$(hostapd -B -P "$RUN_DIR/hostapd.pid" "$RUN_DIR/hostapd.conf" 2>&1); then
+        wait_for 50 hostapd_settled "$AP_IFACE" || true
+        if iface_beaconing "$AP_IFACE"; then started=1; break; fi
+        hostapd_gone || [ "$w" = wide ] || { started=1; break; }   # alive but slow to beacon: continue as before
+        out="did not start beaconing"
+      fi
+      pkill -F "$RUN_DIR/hostapd.pid" -x hostapd 2>/dev/null || true
+      wait_for 20 hostapd_gone || true
+      [ "$w" = wide ] && echo "NOTE: wider channel not accepted ($(grep -v '^Configuration file' <<< "$out" | tail -n 1)); using 20 MHz."
+    done
+    [ -n "$started" ] || { priv_stop quiet; die "hostapd failed. Debug with: sudo hostapd -d $RUN_DIR/hostapd.conf"; }
   fi
   dnsmasq --conf-file=/dev/null --interface="$AP_IFACE" --bind-interfaces --except-interface=lo \
     --listen-address="$SUBNET.1" --dhcp-range="$SUBNET.10,$SUBNET.100,12h" --dhcp-option="6,$DNS" \
@@ -338,6 +388,26 @@ priv_start() {
 
   local band="2.4 GHz"; [ "$mode" = a ] && band="5 GHz"
   echo "${G}Hotspot '$SSID' is ON${N} - $band, channel $ch, security $sec, sharing internet from $wifi."
+}
+
+hostapd_gone() { ! pgrep -F "$RUN_DIR/hostapd.pid" -x hostapd >/dev/null 2>&1; }
+hostapd_settled() { iface_beaconing "$1" || hostapd_gone; }
+# hostapd configuration; $1 = hw_mode, $2 = channel, $3 = extra lines for a wider channel (from wide_conf).
+write_hostapd_conf() {
+  (umask 077
+  {
+    echo "interface=$AP_IFACE"; echo "driver=nl80211"; echo "ssid=$SSID"
+    echo "hw_mode=$1"; echo "channel=$2"; echo "ieee80211n=1"
+    [ "$1" = a ] && echo "ieee80211ac=1"
+    [ -n "$3" ] && printf '%s\n' "$3"
+    echo "wmm_enabled=1"; echo "auth_algs=1"
+    case "$SECURITY" in
+      open) ;;
+      wpa3) printf '%s\n' wpa=2 wpa_key_mgmt=SAE rsn_pairwise=CCMP ieee80211w=2 sae_pwe=2 "sae_password=$PASSWORD" ;;
+      wpa2-wpa3) printf '%s\n' wpa=2 "wpa_key_mgmt=WPA-PSK SAE" rsn_pairwise=CCMP ieee80211w=1 sae_pwe=2 "wpa_passphrase=$PASSWORD" "sae_password=$PASSWORD" ;;
+      *) printf '%s\n' wpa=2 wpa_key_mgmt=WPA-PSK rsn_pairwise=CCMP "wpa_passphrase=$PASSWORD" ;;
+    esac
+  } > "$RUN_DIR/hostapd.conf")
 }
 
 # Wi-Fi Direct group owner through the system wpa_supplicant (the one NetworkManager runs). Sets AP_IFACE, GO_NET.
@@ -367,11 +437,11 @@ go_start() {
   r=$("${w[@]}" p2p_group_add "persistent=$GO_NET" "freq=$(freq_of_channel "$ch")" ht40 vht)
   [ "$r" = OK ] || r=$("${w[@]}" p2p_group_add "persistent=$GO_NET" "freq=$(freq_of_channel "$ch")")
   [ "$r" = OK ] || go_fail "wpa_supplicant could not start a Wi-Fi Direct group on channel $ch"
-  for i in $(seq 20); do
-    sleep 0.5
+  for i in $(seq 100); do   # up to 10 s
     g=$(iw dev | awk '/Interface/{i=$2} /type P2P-GO/{print i}' | grep -vxF "$before" | head -n 1 || true)
-    [ -n "$g" ] && AP_IFACE=$g && iw dev "$g" info | grep -q ssid && break
+    [ -n "$g" ] && AP_IFACE=$g && iface_beaconing "$g" && break
     g=""
+    sleep 0.1
   done
   # wpa_supplicant stores the running persistent group as one more network: remember it for stop.
   GO_NET="$GO_NET $("${w[@]}" list_networks | awk 'NR>1{print $1}' | grep -vxF "$nets_before" | grep -vx "${GO_NET%% *}" | tr '\n' ' ' || true)"
@@ -422,7 +492,8 @@ priv_stop() {
   if [ -n "$up" ] && [ -S "/run/wpa_supplicant/p2p-dev-$up" ]; then
     [ "$mode" = p2p-go ] && [ -e "/sys/class/net/$ap" ] && wpa_cli -i "p2p-dev-$up" p2p_group_remove "$ap" >/dev/null 2>&1 || true
     for n in $net; do [[ "$n" =~ ^[0-9]+$ ]] && wpa_cli -i "p2p-dev-$up" remove_network "$n" >/dev/null 2>&1; done || true
-    sleep 0.5
+    # Give wpa_supplicant time to tear the group interface down itself before it is deleted below.
+    if [ "$mode" = p2p-go ]; then wait_for 5 iface_gone "$ap" || true; fi
   fi
   # A group interface that wpa_supplicant lost track of stays behind; delete it like the AP interface.
   iw dev "$ap" del 2>/dev/null || true

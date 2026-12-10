@@ -1,7 +1,7 @@
 // wifi-hotspot Quick Settings toggle for GNOME Shell 45+.
 //
 // Start / stop runs the wifi-hotspot CLI with SUDO_ASKPASS pointing at wifi-hotspot-gui, so the
-// sudo password is asked in a dialog. Whether the hotspot is up is polled cheaply from
+// sudo password, if one is needed, is asked in a dialog. Whether the hotspot is up is polled cheaply from
 // /sys/class/net/<AP_IFACE>; details and connected stations come from `wifi-hotspot-gui --json`,
 // which is only run while the hotspot is up.
 // License: MIT
@@ -27,7 +27,7 @@ const POLL_SECONDS = 3;
 const DETAILS_EVERY_N_POLLS = 3; // while the menu is closed: refresh the device count every ~9 s
 const CONF_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'wifi-hotspot']);
 const SETTINGS_FILE = GLib.build_filenamev([CONF_DIR, 'settings']);
-const STATE_FILE = GLib.build_filenamev([CONF_DIR, 'run', 'state']);
+const STATE_FILE = '/run/wifi-hotspot/state';
 const BUSY_LABELS = {start: 'Starting…', stop: 'Stopping…', restart: 'Restarting…'};
 const PLACEHOLDERS = {
     off: 'Turn on the hotspot to share this computer\'s Wi-Fi connection.',

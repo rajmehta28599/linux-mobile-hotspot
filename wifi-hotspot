@@ -1,32 +1,38 @@
 #!/usr/bin/env bash
 # wifi-hotspot - run a Wi-Fi hotspot while staying connected to Wi-Fi, on ONE Wi-Fi card (Linux).
 # Creates a virtual AP interface next to your Wi-Fi interface and runs hostapd + dnsmasq on it.
+# When the Wi-Fi channel does not allow an access point (e.g. 5 GHz "no IR" channels on Intel cards),
+# it starts a Wi-Fi Direct group owner on an allowed channel instead (no DIRECT- name, any device can join).
 # https://github.com/rajmehta28599/linux-mobile-hotspot   License: MIT
 set -euo pipefail
 
-VERSION=1.0.0
+VERSION=1.1.0
+SELF_INSTALLED=/usr/local/bin/wifi-hotspot
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/wifi-hotspot"
 SETTINGS="$CONF_DIR/settings"
-RUN_DIR="$CONF_DIR/run"
+RUN_DIR=/run/wifi-hotspot            # root-owned: state, dnsmasq leases, hostapd.conf
+NM_CONF=/run/NetworkManager/conf.d/90-wifi-hotspot.conf   # under /run: gone after a reboot
+SETTING_KEYS="SSID PASSWORD BAND SECURITY WIFI_IFACE AP_IFACE SUBNET DNS"
 
 # ---------- defaults (overridden by settings file) ----------
 SSID="LinuxHotspot"
 PASSWORD="change-me-please"
-BAND=auto            # auto | 2.4 | 5   (only used when Wi-Fi is disconnected)
+BAND=auto            # auto | 2.4 | 5
 SECURITY=wpa2        # wpa2 | wpa3 | wpa2-wpa3 | open
 WIFI_IFACE=""        # empty = auto-detect
 AP_IFACE=ap0
 SUBNET=192.168.50    # hotspot clients get $SUBNET.10 - $SUBNET.100
 DNS="8.8.8.8,1.1.1.1"
-# shellcheck disable=SC1090
-[ -f "$SETTINGS" ] && source "$SETTINGS"
 
-# Without a TTY (e.g. launched from the GUI), use SUDO_ASKPASS for the password prompt.
-SUDO=sudo
-[ -t 0 ] || { [ -n "${SUDO_ASKPASS:-}" ] && SUDO="sudo -A"; }
+# The privileged part ('_priv', run through sudo) never reads files the user can edit: the unprivileged
+# part sources the settings file and sends the values on stdin, where they are parsed and validated.
+if [ "${1:-}" != _priv ]; then
+  # shellcheck disable=SC1090
+  [ -f "$SETTINGS" ] && source "$SETTINGS"
+fi
 
 # ---------- helpers ----------
-if [ -t 1 ]; then G=$'\e[32m'; R=$'\e[31m'; Y=$'\e[33m'; B=$'\e[1m'; N=$'\e[0m'; else G= R= Y= B= N=; fi
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then G=$'\e[32m'; R=$'\e[31m'; Y=$'\e[33m'; B=$'\e[1m'; N=$'\e[0m'; else G= R= Y= B= N=; fi
 ok()   { echo "  ${G}[ OK ]${N} $*"; }
 bad()  { echo "  ${R}[FAIL]${N} $*"; FAILS=$((FAILS+1)); }
 warn() { echo "  ${Y}[WARN]${N} $*"; }
@@ -40,6 +46,7 @@ detect_wifi() {
 }
 phy_of()   { iw dev "$1" info 2>/dev/null | awk '/wiphy/{print "phy"$2; exit}'; }
 channel_of() { iw dev "$1" info 2>/dev/null | awk '/channel/{print $2; exit}'; }
+freq_of_channel() { if [ "$1" -le 14 ]; then echo $(( 2407 + 5 * $1 )); else echo $(( 5000 + 5 * $1 )); fi; }
 # Derive a unique MAC for the AP: same as Wi-Fi MAC but with the locally-administered bit set.
 ap_mac() {
   local mac first
@@ -57,6 +64,26 @@ channel_exists() { [ -n "$(channel_line "$1" "$2")" ]; }
 channel_flags() {
   channel_line "$1" "$2" | grep -oE 'no IR|radar detection|disabled' | sort -u | tr '\n' ' ' || true
 }
+free_channel() { channel_exists "$1" "$2" && [ -z "$(channel_flags "$1" "$2")" ]; }
+# Interface combinations of a phy, one per line.
+combos_of() {
+  iw phy "$1" info | awk '/valid interface combinations/{f=1;next} f&&/^\t[A-Z]/{f=0} f' | tr -s ' \t\n' ' ' | sed 's/\* #/\n#/g'
+}
+# Wi-Fi Direct group owner next to the client connection on a different channel (#channels >= 2)?
+go_capable() {
+  combos_of "$1" | grep 'managed' | grep 'P2P-GO' | grep -qvE '#channels <= 1'
+}
+# Channel for a Wi-Fi Direct hotspot: BAND=2.4 -> 2.4 GHz, otherwise 5 GHz channels 149-161 first.
+go_channel() {
+  local phy=$1 c list="149 153 157 161 6 1 11"
+  [ "$BAND" = 2.4 ] && list="6 1 11"
+  for c in $list; do free_channel "$phy" "$c" && { echo "$c"; return; }; done
+}
+# WPA2 PSK (hex) for SSID $1, passphrase on stdin (kept off command lines; wpa_passphrase needs a TTY for that).
+wpa_psk() {
+  python3 -I -c 'import hashlib, os, sys
+print(hashlib.pbkdf2_hmac("sha1", sys.stdin.buffer.read(), os.fsencode(sys.argv[1]), 4096, 32).hex())' "$1"
+}
 pkg_hint() {
   local id=""; [ -f /etc/os-release ] && id=$(. /etc/os-release; echo "${ID} ${ID_LIKE:-}")
   case "$id" in
@@ -66,6 +93,66 @@ pkg_hint() {
     *suse*)            echo "sudo zypper install $*" ;;
     *)                 echo "install with your package manager: $*" ;;
   esac
+}
+
+# Settings are written into hostapd/wpa_supplicant/dnsmasq configs and command lines: reject anything that
+# could inject extra lines or arguments. 'validate_settings stop' checks only what stop uses, so a broken
+# settings file never keeps a running hotspot from being stopped.
+validate_settings() {
+  local re_if='^[A-Za-z0-9_.-]{1,15}$' o
+  [ "${1:-}" = stop ] || validate_hotspot_settings
+  [ -z "$WIFI_IFACE" ] || [[ "$WIFI_IFACE" =~ $re_if ]] || die "Invalid WIFI_IFACE '$WIFI_IFACE'"
+  [[ "$AP_IFACE" =~ $re_if ]] || die "Invalid AP_IFACE '$AP_IFACE'"
+  [[ "$SUBNET" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || die "SUBNET must look like 192.168.50"
+  for o in "${BASH_REMATCH[@]:1}"; do [ "$((10#$o))" -le 255 ] || die "SUBNET must look like 192.168.50"; done
+}
+validate_hotspot_settings() {
+  [ ${#SSID} -ge 1 ] && [ "$(printf %s "$SSID" | wc -c)" -le 32 ] || die "SSID must be 1-32 bytes ($SETTINGS)"
+  [[ "$SSID" != *[[:cntrl:]]* ]] || die "SSID must not contain control characters ($SETTINGS)"
+  case "$SECURITY" in wpa2|wpa3|wpa2-wpa3|open) ;; *) die "SECURITY must be wpa2, wpa3, wpa2-wpa3 or open";; esac
+  if [ "$SECURITY" != open ]; then
+    [ ${#PASSWORD} -ge 8 ] && [ ${#PASSWORD} -le 63 ] || die "PASSWORD must be 8-63 characters ($SETTINGS)"
+    ! printf %s "$PASSWORD" | LC_ALL=C grep -q '[^ -~]' ||
+      die "PASSWORD must contain printable ASCII characters only ($SETTINGS)"
+  fi
+  case "$BAND" in auto|2.4|5) ;; *) die "BAND must be auto, 2.4 or 5";; esac
+  [[ "$DNS" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(,[0-9]{1,3}(\.[0-9]{1,3}){3})*$ ]] || die "DNS must be IPv4 addresses separated by commas"
+}
+
+# ---------- privilege handling ----------
+# start/stop re-run this script as root ('_priv <verb>'); install.sh can allow that without a password.
+SUDO=""
+priv() {
+  local verb=$1 self k
+  self=$(readlink -f "$0")
+  validate_settings "$verb"
+  local -a sudo=(sudo)
+  if ! sudo -n -l "$self" _priv "$verb" >/dev/null 2>&1; then
+    # Password needed. Without a TTY (e.g. launched from the GUI), ask through SUDO_ASKPASS.
+    [ -t 0 ] || { [ -n "${SUDO_ASKPASS:-}" ] && sudo=(sudo -A); }
+    "${sudo[@]}" -v || die "sudo authentication failed or was cancelled (without a terminal, set SUDO_ASKPASS)"
+  else
+    sudo=(sudo -n)
+  fi
+  for k in $SETTING_KEYS; do printf '%s=%s\n' "$k" "${!k}"; done | "${sudo[@]}" "$self" _priv "$verb"
+}
+
+# Root side: read KEY=value lines from stdin (values are taken literally), then validate for verb $1.
+read_settings_stdin() {
+  local line k v
+  while IFS= read -r line; do
+    k=${line%%=*}; v=${line#*=}
+    case " $SETTING_KEYS " in *" $k "*) printf -v "$k" '%s' "$v" ;; esac
+  done
+  validate_settings "$1"
+}
+
+# Value of KEY from the root-owned state file.
+state_get() { [ -f "$RUN_DIR/state" ] || return 0; sed -n "s/^$1=//p" "$RUN_DIR/state" | head -n 1; }
+# Is the hotspot's DHCP server running? (It ends with the login session; the Wi-Fi Direct group does not.)
+dnsmasq_alive() {
+  local pid; pid=$(cat "$RUN_DIR/dnsmasq.pid" 2>/dev/null || true)
+  [[ "$pid" =~ ^[0-9]+$ ]] && [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = dnsmasq ]
 }
 
 # ---------- check ----------
@@ -87,6 +174,8 @@ cmd_check() {
     if has "$t"; then ok "$t found"; else bad "$t not found"; [ "$t" = ip ] && t=iproute2; missing+=("$t"); fi
   done
   [ ${#missing[@]} -gt 0 ] && info "Install: $(pkg_hint "${missing[@]}")"
+  if has wpa_cli && has python3; then ok "wpa_cli found (Wi-Fi Direct fallback available)"
+  else info "wpa_cli or python3 not found - no Wi-Fi Direct fallback on restricted channels"; fi
   has iw || { echo; echo "Cannot check hardware without 'iw'."; return 1; }
 
   echo; echo "${B}Wi-Fi hardware${N}"
@@ -105,8 +194,7 @@ cmd_check() {
     bad "Card does NOT support AP mode - no hotspot possible with this card"
   fi
 
-  local combos; combos=$(echo "$phyinfo" | awk '/valid interface combinations/{f=1;next} f&&/^\t[A-Z]/{f=0} f' | tr -s ' \t\n' ' ' | sed 's/\* #/\n#/g')
-  local both; both=$(echo "$combos" | grep 'managed' | grep -E '[{ ,]AP[ ,}]' || true)
+  local both; both=$(combos_of "$phy" | grep 'managed' | grep -E '[{ ,]AP[ ,}]' || true)
   if [ -n "$both" ]; then
     ok "Card allows Wi-Fi client + hotspot at the same time"
     if echo "$both" | grep -qE '#channels <= 1'; then
@@ -118,6 +206,9 @@ cmd_check() {
     bad "Card does NOT allow client + AP at the same time (no 'managed' + 'AP' interface combination)"
     info "Workaround: use a second USB Wi-Fi adapter, or share a wired connection instead"
   fi
+  local go=""; go_capable "$phy" && go=1
+  if [ -n "$go" ]; then ok "Card allows Wi-Fi client + Wi-Fi Direct group owner on different channels (fallback)"
+  else info "No Wi-Fi Direct multi-channel support - no fallback on restricted channels"; fi
 
   echo; echo "${B}Current connection${N}"
   local ch; ch=$(channel_of "$wifi")
@@ -128,6 +219,9 @@ cmd_check() {
     info "Wi-Fi connected on $band, channel $ch"
     local fl; fl=$(channel_flags "$phy" "$ch")
     if [ -z "$fl" ]; then ok "Hotspot is allowed on channel $ch"
+    elif [ -n "$go" ] && [ -n "$(go_channel "$phy")" ]; then
+      ok "Channel $ch does not allow an access point (${fl% }); the hotspot will run as Wi-Fi Direct group owner on channel $(go_channel "$phy")"
+      info "The radio then alternates between two channels, so hotspot speed is lower"
     else
       warn "Hotspot NOT allowed on channel $ch (${fl% }) - regulatory restriction on the current channel"
       local con=""; has nmcli && con=$(nmcli -t -f NAME,DEVICE connection show --active 2>/dev/null | awk -F: -v d="$wifi" '$2==d{print $1; exit}')
@@ -135,106 +229,166 @@ cmd_check() {
     fi
   fi
   local ap5=() c
-  for c in 36 40 44 48 149 153 157 161 165; do channel_exists "$phy" "$c" && [ -z "$(channel_flags "$phy" "$c")" ] && ap5+=("$c"); done
+  for c in 36 40 44 48 149 153 157 161 165; do free_channel "$phy" "$c" && ap5+=("$c"); done
   if [ ${#ap5[@]} -gt 0 ]; then info "5 GHz channels where a hotspot is allowed: ${ap5[*]}"
   else info "No 5 GHz channel currently allows a hotspot on this card/region - use 2.4 GHz"; fi
   info "Allowed channels can change at runtime (e.g. Intel LAR updates them from detected country)"
 
   echo; echo "${B}Network services${N}"
-  if has nmcli && systemctl is-active --quiet NetworkManager 2>/dev/null; then ok "NetworkManager running (tool tells it to ignore $AP_IFACE)"
+  if has nmcli && systemctl is-active --quiet NetworkManager 2>/dev/null; then ok "NetworkManager running (tool tells it to ignore the hotspot interface)"
   else info "NetworkManager not running (fine)"; fi
   if systemctl is-active --quiet firewalld 2>/dev/null; then
-    warn "firewalld is active - the tool adds $AP_IFACE to the 'trusted' zone and enables masquerade (UNTESTED)"
+    warn "firewalld is active - the tool adds the hotspot interface to the 'trusted' zone and enables masquerade (UNTESTED)"
   elif has ufw && systemctl is-active --quiet ufw 2>/dev/null; then ok "ufw active (supported - tool inserts iptables rules)"
   else ok "No managed firewall detected"; fi
 
   echo; echo "${B}Settings${N}"
   if [ -f "$SETTINGS" ]; then ok "Settings file: $SETTINGS"; else warn "No settings file yet - run install.sh or copy settings.example to $SETTINGS"; fi
   [ "$PASSWORD" = "change-me-please" ] && warn "PASSWORD is still the default - change it in $SETTINGS"
+  if sudo -n -l "$SELF_INSTALLED" _priv start >/dev/null 2>&1; then ok "Start/stop need no password (sudoers rule installed)"
+  else info "Start/stop ask for your password (run install.sh to allow them without one)"; fi
 
   echo
   if [ "$FAILS" -eq 0 ]; then echo "${G}${B}Your system is supported.${N} Run: wifi-hotspot start"
   else echo "${R}${B}$FAILS check(s) failed.${N} See README > Troubleshooting."; return 1; fi
 }
 
-# ---------- start ----------
-cmd_start() {
+# ---------- start (root) ----------
+priv_start() {
   for t in iw hostapd dnsmasq iptables ip; do has "$t" || die "'$t' missing. Run: wifi-hotspot check"; done
-  [ "$SECURITY" = open ] || { [ ${#PASSWORD} -ge 8 ] && [ ${#PASSWORD} -le 63 ]; } || die "PASSWORD must be 8-63 characters ($SETTINGS)"
-  [ ${#SSID} -ge 1 ] && [ ${#SSID} -le 32 ] || die "SSID must be 1-32 characters ($SETTINGS)"
-  case "$SECURITY" in wpa2|wpa3|wpa2-wpa3|open) ;; *) die "SECURITY must be wpa2, wpa3, wpa2-wpa3 or open";; esac
-  [ "$PASSWORD" = "change-me-please" ] && echo "${Y}WARNING:${N} using the default password - change it in $SETTINGS"
 
-  local wifi phy ch mode
+  local wifi phy ch mode use_go=""
   wifi=$(detect_wifi); [ -n "$wifi" ] || die "No Wi-Fi interface found"
   phy=$(phy_of "$wifi")
   ch=$(channel_of "$wifi")
   if [ -n "$ch" ]; then
-    [ "$BAND" = 2.4 ] && [ "$ch" -gt 14 ] && echo "NOTE: Wi-Fi is on 5 GHz (ch $ch); hotspot must use the same channel, BAND=2.4 ignored."
-    [ "$BAND" = 5 ] && [ "$ch" -le 14 ] && echo "NOTE: Wi-Fi is on 2.4 GHz (ch $ch); hotspot must use the same channel, BAND=5 ignored."
+    if [ -n "$(channel_flags "$phy" "$ch")" ]; then
+      local fl; fl=$(channel_flags "$phy" "$ch")
+      # The access point would have to share this channel, but it is restricted. A Wi-Fi Direct group owner
+      # may use a second channel, so run the hotspot as one on an allowed channel instead.
+      go_capable "$phy" && has wpa_cli && has python3 && [ -S "/run/wpa_supplicant/p2p-dev-$wifi" ] ||
+        die "Hotspot not allowed on channel $ch (${fl% }). Connect your Wi-Fi to a 2.4 GHz network and retry."
+      ch=$(go_channel "$phy")
+      [ -n "$ch" ] || die "Hotspot not allowed on channel $(channel_of "$wifi") (${fl% }) and no free channel for Wi-Fi Direct. Connect your Wi-Fi to a 2.4 GHz network and retry."
+      echo "NOTE: Wi-Fi channel $(channel_of "$wifi") does not allow an access point (${fl% }); using Wi-Fi Direct on channel $ch."
+      use_go=1
+    else
+      [ "$BAND" = 2.4 ] && [ "$ch" -gt 14 ] && echo "NOTE: Wi-Fi is on 5 GHz (ch $ch); hotspot must use the same channel, BAND=2.4 ignored."
+      [ "$BAND" = 5 ] && [ "$ch" -le 14 ] && echo "NOTE: Wi-Fi is on 2.4 GHz (ch $ch); hotspot must use the same channel, BAND=5 ignored."
+    fi
   else
     case "$BAND" in
-      5) ch=""; local c; for c in 149 153 157 161 36 40 44 48; do channel_exists "$phy" "$c" && [ -z "$(channel_flags "$phy" "$c")" ] && { ch=$c; break; }; done
+      5) ch=""; local c; for c in 149 153 157 161 36 40 44 48; do free_channel "$phy" "$c" && { ch=$c; break; }; done
          [ -n "$ch" ] || die "No 5 GHz channel allows a hotspot on this card/region. Use BAND=2.4" ;;
       *) ch=6 ;;
     esac
+    [ -z "$(channel_flags "$phy" "$ch")" ] || die "Hotspot not allowed on channel $ch ($(channel_flags "$phy" "$ch"))."
   fi
-  local fl; fl=$(channel_flags "$phy" "$ch")
-  [ -z "$fl" ] || die "Hotspot not allowed on channel $ch ($fl). Connect your Wi-Fi to a 2.4 GHz network and retry."
   if [ "$ch" -le 14 ]; then mode=g; else mode=a; fi
 
-  $SUDO -v || die "sudo authentication failed or was cancelled (without a terminal, set SUDO_ASKPASS)"
-  mkdir -p "$RUN_DIR"; chmod 700 "$CONF_DIR" "$RUN_DIR"
-  cmd_stop quiet
+  [ -L "$RUN_DIR" ] && die "$RUN_DIR is a symlink"
+  mkdir -p -m 755 "$RUN_DIR"; chown root:root "$RUN_DIR"; chmod 755 "$RUN_DIR"
+  priv_stop quiet
 
-  # Tell NetworkManager to leave the AP interface alone (otherwise it flips it to 'managed' -> "Device or resource busy")
-  local rule=/etc/udev/rules.d/90-wifi-hotspot-unmanaged.rules
-  local line="ACTION==\"add\", SUBSYSTEM==\"net\", KERNEL==\"$AP_IFACE\", ENV{NM_UNMANAGED}=\"1\""
-  if ! grep -qsF "$line" "$rule"; then $SUDO install -m 644 /dev/stdin "$rule" <<< "$line"; $SUDO udevadm control --reload; fi
+  local go_net=""
+  if [ -n "$use_go" ]; then
+    go_start "$wifi" "$ch"
+  else
+    # Tell NetworkManager to leave the AP interface alone (otherwise it flips it to 'managed' -> "Device or resource busy")
+    local rule=/etc/udev/rules.d/90-wifi-hotspot-unmanaged.rules
+    local line="ACTION==\"add\", SUBSYSTEM==\"net\", KERNEL==\"$AP_IFACE\", ENV{NM_UNMANAGED}=\"1\""
+    if ! grep -qsF "$line" "$rule"; then install -m 644 /dev/stdin "$rule" <<< "$line"; udevadm control --reload; fi
 
-  $SUDO iw dev "$wifi" interface add "$AP_IFACE" type __ap addr "$(ap_mac "$wifi")"
-  sleep 1
-  has nmcli && nmcli device set "$AP_IFACE" managed no >/dev/null 2>&1 || true
+    iw dev "$wifi" interface add "$AP_IFACE" type __ap addr "$(ap_mac "$wifi")"
+    sleep 1
+    has nmcli && nmcli device set "$AP_IFACE" managed no >/dev/null 2>&1 || true
 
-  {
-    echo "interface=$AP_IFACE"; echo "driver=nl80211"; echo "ssid=$SSID"
-    echo "hw_mode=$mode"; echo "channel=$ch"; echo "ieee80211n=1"
-    [ "$mode" = a ] && echo "ieee80211ac=1"
-    echo "wmm_enabled=1"; echo "auth_algs=1"
-    case "$SECURITY" in
-      open) ;;
-      wpa3) printf '%s\n' wpa=2 wpa_key_mgmt=SAE rsn_pairwise=CCMP ieee80211w=2 sae_pwe=2 "sae_password=$PASSWORD" ;;
-      wpa2-wpa3) printf '%s\n' wpa=2 "wpa_key_mgmt=WPA-PSK SAE" rsn_pairwise=CCMP ieee80211w=1 sae_pwe=2 "wpa_passphrase=$PASSWORD" "sae_password=$PASSWORD" ;;
-      *) printf '%s\n' wpa=2 wpa_key_mgmt=WPA-PSK rsn_pairwise=CCMP "wpa_passphrase=$PASSWORD" ;;
-    esac
-  } > "$RUN_DIR/hostapd.conf"
-  chmod 600 "$RUN_DIR/hostapd.conf"
+    (umask 077
+    {
+      echo "interface=$AP_IFACE"; echo "driver=nl80211"; echo "ssid=$SSID"
+      echo "hw_mode=$mode"; echo "channel=$ch"; echo "ieee80211n=1"
+      [ "$mode" = a ] && echo "ieee80211ac=1"
+      echo "wmm_enabled=1"; echo "auth_algs=1"
+      case "$SECURITY" in
+        open) ;;
+        wpa3) printf '%s\n' wpa=2 wpa_key_mgmt=SAE rsn_pairwise=CCMP ieee80211w=2 sae_pwe=2 "sae_password=$PASSWORD" ;;
+        wpa2-wpa3) printf '%s\n' wpa=2 "wpa_key_mgmt=WPA-PSK SAE" rsn_pairwise=CCMP ieee80211w=1 sae_pwe=2 "wpa_passphrase=$PASSWORD" "sae_password=$PASSWORD" ;;
+        *) printf '%s\n' wpa=2 wpa_key_mgmt=WPA-PSK rsn_pairwise=CCMP "wpa_passphrase=$PASSWORD" ;;
+      esac
+    } > "$RUN_DIR/hostapd.conf")
+  fi
 
-  $SUDO ip addr flush dev "$AP_IFACE"
-  $SUDO ip addr add "$SUBNET.1/24" dev "$AP_IFACE"
-  $SUDO hostapd -B -P "$RUN_DIR/hostapd.pid" "$RUN_DIR/hostapd.conf" >/dev/null || die "hostapd failed. Debug with: $SUDO hostapd -d $RUN_DIR/hostapd.conf"
-  sleep 2
-  $SUDO dnsmasq --conf-file=/dev/null --interface="$AP_IFACE" --bind-interfaces --except-interface=lo \
+  ip addr flush dev "$AP_IFACE"
+  ip addr add "$SUBNET.1/24" dev "$AP_IFACE"
+  if [ -z "$use_go" ]; then
+    hostapd -B -P "$RUN_DIR/hostapd.pid" "$RUN_DIR/hostapd.conf" >/dev/null || { priv_stop quiet; die "hostapd failed. Debug with: sudo hostapd -d $RUN_DIR/hostapd.conf"; }
+    sleep 2
+  fi
+  dnsmasq --conf-file=/dev/null --interface="$AP_IFACE" --bind-interfaces --except-interface=lo \
     --listen-address="$SUBNET.1" --dhcp-range="$SUBNET.10,$SUBNET.100,12h" --dhcp-option="6,$DNS" \
     --dhcp-leasefile="$RUN_DIR/dnsmasq.leases" --pid-file="$RUN_DIR/dnsmasq.pid"
 
-  $SUDO sysctl -qw net.ipv4.ip_forward=1
+  sysctl -qw net.ipv4.ip_forward=1
   fw add "$wifi"
-  echo "$wifi" > "$RUN_DIR/wifi_iface"
-  printf 'SSID=%q\nCHANNEL=%s\nSECURITY=%s\nWIFI_IFACE=%s\nAP_IFACE=%s\nSUBNET=%s\nSTARTED=%s\n' \
-    "$SSID" "$ch" "$SECURITY" "$wifi" "$AP_IFACE" "$SUBNET" "$(date +%s)" > "$RUN_DIR/state"
+  local sec=$SECURITY; [ -n "$use_go" ] && [ "$SECURITY" != open ] && sec=wpa2
+  printf 'SSID=%q\nCHANNEL=%s\nSECURITY=%s\nWIFI_IFACE=%s\nAP_IFACE=%s\nSUBNET=%s\nSTARTED=%s\nMODE=%s\nGO_NET=%s\n' \
+    "$SSID" "$ch" "$sec" "$wifi" "$AP_IFACE" "$SUBNET" "$(date +%s)" "$([ -n "$use_go" ] && echo p2p-go || echo ap)" "$GO_NET" \
+    > "$RUN_DIR/state"
+  chmod 644 "$RUN_DIR/state"
 
   local band="2.4 GHz"; [ "$mode" = a ] && band="5 GHz"
-  echo "${G}Hotspot '$SSID' is ON${N} - $band, channel $ch, security $SECURITY, sharing internet from $wifi."
+  echo "${G}Hotspot '$SSID' is ON${N} - $band, channel $ch, security $sec, sharing internet from $wifi."
 }
+
+# Wi-Fi Direct group owner through the system wpa_supplicant (the one NetworkManager runs). Sets AP_IFACE, GO_NET.
+GO_NET=""
+go_start() {
+  local wifi=$1 ch=$2 w r i g before
+  w=(wpa_cli -i "p2p-dev-$wifi")
+  # NetworkManager removes Wi-Fi Direct groups it did not create; keep it away from them while the hotspot runs.
+  printf '%s\n' "# Written by wifi-hotspot while the hotspot runs; removed by 'wifi-hotspot stop'." \
+    "[keyfile]" "unmanaged-devices=interface-name:p2p-$wifi-*" | install -D -m 644 /dev/stdin "$NM_CONF"
+  nmcli general reload conf >/dev/null 2>&1 || true
+
+  GO_NET=$("${w[@]}" add_network | tail -n 1)
+  [[ "$GO_NET" =~ ^[0-9]+$ ]] || { GO_NET=""; go_fail "wpa_supplicant did not accept a new network"; }
+  wset() { r=$("${w[@]}" set_network "$GO_NET" "$1" "$2"); [ "$r" = OK ] || go_fail "wpa_supplicant rejected $1"; }
+  wset mode 3; wset disabled 2
+  wset ssid "$(printf %s "$SSID" | od -An -tx1 | tr -d ' \n')"
+  if [ "$SECURITY" = open ]; then wset key_mgmt NONE
+  else
+    [ "$SECURITY" = wpa2 ] || echo "NOTE: Wi-Fi Direct hotspot uses WPA2 (SECURITY=$SECURITY not supported in this mode)."
+    wset proto RSN; wset key_mgmt WPA-PSK; wset pairwise CCMP; wset group CCMP
+    wset psk "$(printf %s "$PASSWORD" | wpa_psk "$SSID")"
+  fi
+
+  before=$(iw dev | awk '/Interface/{print $2}')
+  local nets_before; nets_before=$("${w[@]}" list_networks | awk 'NR>1{print $1}')
+  r=$("${w[@]}" p2p_group_add "persistent=$GO_NET" "freq=$(freq_of_channel "$ch")" ht40 vht)
+  [ "$r" = OK ] || r=$("${w[@]}" p2p_group_add "persistent=$GO_NET" "freq=$(freq_of_channel "$ch")")
+  [ "$r" = OK ] || go_fail "wpa_supplicant could not start a Wi-Fi Direct group on channel $ch"
+  for i in $(seq 20); do
+    sleep 0.5
+    g=$(iw dev | awk '/Interface/{i=$2} /type P2P-GO/{print i}' | grep -vxF "$before" | head -n 1 || true)
+    [ -n "$g" ] && AP_IFACE=$g && iw dev "$g" info | grep -q ssid && break
+    g=""
+  done
+  # wpa_supplicant stores the running persistent group as one more network: remember it for stop.
+  GO_NET="$GO_NET $("${w[@]}" list_networks | awk 'NR>1{print $1}' | grep -vxF "$nets_before" | grep -vx "${GO_NET%% *}" | tr '\n' ' ' || true)"
+  GO_NET=$(echo $GO_NET)
+  [ -n "$g" ] && return 0
+  go_fail "the Wi-Fi Direct group did not come up"
+}
+# Undo a half-started Wi-Fi Direct group (there is no state file yet).
+go_fail() { GO_FAILED=1 priv_stop quiet; die "$1"; }
 
 # iptables rules (+ firewalld zone if active). $1 = add|del, $2 = upstream iface
 fw() {
   local op=$1 up=$2 a
   ipt() { # ipt <table> <chain> <rule...> : idempotent add / delete
     local t=$1 c=$2; shift 2
-    if [ "$op" = add ]; then $SUDO iptables -t "$t" -C "$c" "$@" 2>/dev/null || $SUDO iptables -t "$t" -I "$c" "$@"
-    else while $SUDO iptables -t "$t" -D "$c" "$@" 2>/dev/null; do :; done; fi
+    if [ "$op" = add ]; then iptables -t "$t" -C "$c" "$@" 2>/dev/null || iptables -t "$t" -I "$c" "$@"
+    else while iptables -t "$t" -D "$c" "$@" 2>/dev/null; do :; done; fi
   }
   ipt nat POSTROUTING -s "$SUBNET.0/24" -o "$up" -j MASQUERADE
   ipt filter FORWARD -i "$AP_IFACE" -o "$up" -j ACCEPT
@@ -242,40 +396,56 @@ fw() {
   ipt filter INPUT -i "$AP_IFACE" -j ACCEPT
   if systemctl is-active --quiet firewalld 2>/dev/null; then
     a=$([ "$op" = add ] && echo add || echo remove)
-    $SUDO firewall-cmd -q --zone=trusted --"$a"-interface="$AP_IFACE" 2>/dev/null || true
-    local z; z=$($SUDO firewall-cmd --get-zone-of-interface="$up" 2>/dev/null || echo public)
-    [ "$op" = add ] && $SUDO firewall-cmd -q --zone="$z" --add-masquerade 2>/dev/null || true
+    firewall-cmd -q --zone=trusted --"$a"-interface="$AP_IFACE" 2>/dev/null || true
+    local z; z=$(firewall-cmd --get-zone-of-interface="$up" 2>/dev/null || echo public)
+    [ "$op" = add ] && firewall-cmd -q --zone="$z" --add-masquerade 2>/dev/null || true
   fi
 }
 
-# ---------- stop ----------
-cmd_stop() {
-  local quiet=${1:-}
-  # Authenticate once up front; otherwise a cancelled prompt is repeated for every sudo call below.
-  [ -n "$quiet" ] || $SUDO -v || die "sudo authentication failed or was cancelled (without a terminal, set SUDO_ASKPASS)"
-  [ -d "$RUN_DIR" ] || mkdir -p "$RUN_DIR"
-  # dnsmasq runs as 'nobody' and cannot delete its pid file in this 700 directory, so a pid file
+# ---------- stop (root) ----------
+priv_stop() {
+  local quiet=${1:-} re_if='^[A-Za-z0-9_.-]{1,15}$'
+  # dnsmasq runs as 'nobody' and cannot delete its pid file in this root-owned directory, so a pid file
   # can be stale and its PID reused by an unrelated process: only signal a matching process name.
-  $SUDO pkill -F "$RUN_DIR/hostapd.pid" -x hostapd 2>/dev/null || true
-  $SUDO pkill -F "$RUN_DIR/dnsmasq.pid" -x dnsmasq 2>/dev/null || true
-  rm -f "$RUN_DIR/hostapd.pid" "$RUN_DIR/dnsmasq.pid"
-  local up; up=$(cat "$RUN_DIR/wifi_iface" 2>/dev/null || detect_wifi)
-  [ -n "$up" ] && fw del "$up"
-  $SUDO iw dev "$AP_IFACE" del 2>/dev/null || true
-  rm -f "$RUN_DIR/wifi_iface" "$RUN_DIR/state"
+  pkill -F "$RUN_DIR/hostapd.pid" -x hostapd 2>/dev/null || true
+  pkill -F "$RUN_DIR/dnsmasq.pid" -x dnsmasq 2>/dev/null || true
+  rm -f "$RUN_DIR/hostapd.pid" "$RUN_DIR/dnsmasq.pid" "$RUN_DIR/hostapd.conf"
+
+  # Interface and upstream of the running hotspot come from the state file; fall back to the settings.
+  local ap up mode net n
+  ap=$(state_get AP_IFACE); [[ "$ap" =~ $re_if ]] || ap=$AP_IFACE
+  up=$(state_get WIFI_IFACE); [[ "$up" =~ $re_if ]] || up=$(detect_wifi)
+  mode=$(state_get MODE); net=$(state_get GO_NET)
+  [ -n "${GO_FAILED:-}" ] && { mode=p2p-go; net=$GO_NET; ap=$AP_IFACE; }
+  [ -n "$up" ] && AP_IFACE=$ap fw del "$up"
+
+  if [ -n "$up" ] && [ -S "/run/wpa_supplicant/p2p-dev-$up" ]; then
+    [ "$mode" = p2p-go ] && [ -e "/sys/class/net/$ap" ] && wpa_cli -i "p2p-dev-$up" p2p_group_remove "$ap" >/dev/null 2>&1 || true
+    for n in $net; do [[ "$n" =~ ^[0-9]+$ ]] && wpa_cli -i "p2p-dev-$up" remove_network "$n" >/dev/null 2>&1; done || true
+    sleep 0.5
+  fi
+  # A group interface that wpa_supplicant lost track of stays behind; delete it like the AP interface.
+  iw dev "$ap" del 2>/dev/null || true
+  [ "$ap" != "$AP_IFACE" ] && iw dev "$AP_IFACE" del 2>/dev/null || true
+  if [ -f "$NM_CONF" ]; then rm -f "$NM_CONF"; nmcli general reload conf >/dev/null 2>&1 || true; fi
+  rm -f "$RUN_DIR/state"
   [ -z "$quiet" ] && echo "Hotspot stopped."
   return 0
 }
 
 # ---------- status ----------
 cmd_status() {
-  local apinfo; apinfo=$(iw dev "$AP_IFACE" info 2>/dev/null || true)
-  if echo "$apinfo" | grep -q 'type AP' && ! echo "$apinfo" | grep -q 'ssid'; then
+  local ap apinfo; ap=$(state_get AP_IFACE); [ -n "$ap" ] || ap=$AP_IFACE
+  apinfo=$(iw dev "$ap" info 2>/dev/null || true)
+  if echo "$apinfo" | grep -qE 'type (AP|P2P-GO)' && ! echo "$apinfo" | grep -q 'ssid'; then
     echo "${Y}Hotspot INTERRUPTED${N} - the Wi-Fi connection changed channel; run: wifi-hotspot restart"
-  elif echo "$apinfo" | grep -q 'type AP'; then
+  elif echo "$apinfo" | grep -qE 'type (AP|P2P-GO)' && [ -f "$RUN_DIR/state" ] && ! dnsmasq_alive; then
+    echo "${Y}Hotspot INTERRUPTED${N} - its DHCP server stopped (e.g. after logging out); run: wifi-hotspot restart"
+  elif echo "$apinfo" | grep -qE 'type (AP|P2P-GO)'; then
     echo "${G}Hotspot ON${N}"
-    iw dev "$AP_IFACE" info | grep -E 'ssid|channel' | sed 's/^\s*/  /'
-    local macs; macs=$(iw dev "$AP_IFACE" station dump 2>/dev/null | awk '/^Station/{print $2}')
+    echo "$apinfo" | grep -E 'ssid|channel' | sed 's/^\s*/  /'
+    [ "$(state_get MODE)" = p2p-go ] && echo "  mode: Wi-Fi Direct group owner ($ap)"
+    local macs; macs=$(iw dev "$ap" station dump 2>/dev/null | awk '/^Station/{print $2}')
     echo "  connected devices: $(echo -n "$macs" | grep -c . || true)"
     local m ip name
     for m in $macs; do
@@ -308,11 +478,21 @@ USAGE
 
 case "${1:-}" in
   check)  cmd_check ;;
-  start)  cmd_start ;;
-  stop)   cmd_stop ;;
-  restart) cmd_start ;;
+  start|restart)
+    [ "$PASSWORD" = "change-me-please" ] && [ "$SECURITY" != open ] && echo "${Y}WARNING:${N} using the default password - change it in $SETTINGS"
+    priv start ;;
+  stop)   priv stop ;;
   status) cmd_status ;;
   config) mkdir -p "$CONF_DIR"; "${EDITOR:-nano}" "$SETTINGS" ;;
+  _priv)
+    [ "$(id -u)" -eq 0 ] || die "internal command, use: wifi-hotspot start|stop"
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    read_settings_stdin "${2:-}"
+    case "${2:-}" in
+      start) priv_start ;;
+      stop)  priv_stop ;;
+      *) die "unknown command" ;;
+    esac ;;
   -v|--version) echo "$VERSION" ;;
   *) usage ;;
 esac

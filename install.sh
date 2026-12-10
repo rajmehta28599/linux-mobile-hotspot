@@ -4,11 +4,17 @@
 #   ./install.sh --gui       install the CLI and the GTK4 GUI
 #   ./install.sh --gnome     install the CLI, the GUI and the GNOME Shell Quick Settings toggle
 #   ./install.sh --uninstall remove (keeps your settings)
+# Add --ask-password to any install command to keep asking for your password on every start/stop.
 set -euo pipefail
 cd "$(dirname "$0")"
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/wifi-hotspot"
 EXT_UUID=wifi-hotspot@linux-mobile-hotspot
 EXT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$EXT_UUID"
+SUDOERS=/etc/sudoers.d/wifi-hotspot
+
+ask_password=""; args=()
+for a in "$@"; do [ "$a" = --ask-password ] && ask_password=1 || args+=("$a"); done
+set -- "${args[@]+"${args[@]}"}"
 
 # shell_ext_list add|remove <org.gnome.shell key> <uuid>. Edits the setting directly: while GNOME Shell
 # runs, `gnome-extensions enable` refuses extensions that the shell has not loaded yet.
@@ -29,7 +35,8 @@ if [ "${1:-}" = --uninstall ]; then
     rm -rf "$EXT_DIR"
   fi
   sudo rm -f /usr/local/bin/wifi-hotspot /usr/local/bin/wifi-hotspot-gui \
-    /usr/local/share/applications/wifi-hotspot-gui.desktop /etc/udev/rules.d/90-wifi-hotspot-unmanaged.rules
+    /usr/local/share/applications/wifi-hotspot-gui.desktop /etc/udev/rules.d/90-wifi-hotspot-unmanaged.rules \
+    "$SUDOERS" /run/NetworkManager/conf.d/90-wifi-hotspot.conf
   sudo udevadm control --reload 2>/dev/null || true
   echo "Uninstalled. Your settings are still in $CONF_DIR (delete it if you want)."
   exit 0
@@ -52,6 +59,23 @@ fi
 
 
 sudo install -m 755 wifi-hotspot /usr/local/bin/wifi-hotspot
+
+# Let this user start/stop the hotspot without a password. The rule allows only the two fixed commands
+# below; the root part reads its settings from stdin and validates them (see docs/technical.md).
+if [ -z "$ask_password" ]; then
+  tmp=$(mktemp)
+  printf '%s\n' "# Installed by linux-mobile-hotspot install.sh: start/stop the hotspot without a password." \
+    "$(id -un) ALL=(root) NOPASSWD: /usr/local/bin/wifi-hotspot _priv start, /usr/local/bin/wifi-hotspot _priv stop" > "$tmp"
+  if sudo visudo -c -f "$tmp" >/dev/null; then
+    sudo install -m 440 -o root -g root "$tmp" "$SUDOERS"
+    echo "Start/stop will not ask for a password (rule in $SUDOERS; reinstall with --ask-password to undo)."
+  else
+    echo "Could not validate the sudoers rule; start/stop will keep asking for your password."
+  fi
+  rm -f "$tmp"
+else
+  sudo rm -f "$SUDOERS"
+fi
 
 if [ -n "${1:-}" ]; then
   if ! python3 -c 'import gi; gi.require_version("Gtk","4.0"); gi.require_version("Adw","1")' 2>/dev/null; then

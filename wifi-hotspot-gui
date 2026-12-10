@@ -20,7 +20,7 @@ import time
 APP_ID = "io.github.linux_mobile_hotspot"
 CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "wifi-hotspot")
 SETTINGS = os.path.join(CONF_DIR, "settings")
-RUN_DIR = os.path.join(CONF_DIR, "run")
+RUN_DIR = "/run/wifi-hotspot"  # written by the CLI as root
 OUI_FILES = ["/usr/share/ieee-data/oui.txt", "/usr/share/hwdata/oui.txt", "/usr/share/misc/oui.txt"]
 DEFAULTS = {"SSID": "LinuxHotspot", "PASSWORD": "change-me-please", "BAND": "auto", "SECURITY": "wpa2",
             "WIFI_IFACE": "", "AP_IFACE": "ap0", "SUBNET": "192.168.50", "DNS": "8.8.8.8,1.1.1.1"}
@@ -210,16 +210,32 @@ def band_of(freq):
     return "6 GHz"
 
 
+def dnsmasq_alive():
+    try:
+        with open(os.path.join(RUN_DIR, "dnsmasq.pid")) as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/comm") as f:
+            return f.read().strip() == "dnsmasq"
+    except (OSError, ValueError):
+        return False
+
+
 def collect():
     settings = load_settings()
-    ap = settings["AP_IFACE"]
-    wifi = detect_wifi(settings)
     state = read_kv(os.path.join(RUN_DIR, "state"))
+    # The interface comes from the state file: in Wi-Fi Direct mode it is p2p-<wifi>-N, not AP_IFACE.
+    ap = state.get("AP_IFACE") or settings["AP_IFACE"]
+    if not re.fullmatch(r"[\w.-]{1,15}", ap):
+        ap = settings["AP_IFACE"]
+    wifi = detect_wifi(settings)
     info = iface_info(ap)
-    # ap0 in AP mode but without ssid/channel: hostapd was knocked off the air, usually because the
+    # AP interface without ssid/channel: hostapd was knocked off the air, usually because the
     # client interface moved to another channel (single-channel hardware).
-    running = info.get("type") == "AP" and bool(info.get("ssid"))
-    interrupted = info.get("type") == "AP" and not info.get("ssid")
+    is_ap = info.get("type") in ("AP", "P2P-GO")
+    # A started hotspot whose dnsmasq is gone (it ends with the login session) cannot hand out addresses.
+    dhcp_ok = not state or dnsmasq_alive()
+    running = is_ap and bool(info.get("ssid")) and dhcp_ok
+    interrupted = is_ap and not running
     upstream = upstream_link(wifi) if wifi else {"connected": False}
     leases = read_leases(os.path.join(RUN_DIR, "dnsmasq.leases"))
     devices = []

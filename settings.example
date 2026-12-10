@@ -10,8 +10,9 @@ SSID="LinuxHotspot"
 PASSWORD="change-me-please"
 
 # Band: auto | 2.4 | 5
-#   While your Wi-Fi is connected, the hotspot MUST use the same channel as your Wi-Fi
-#   (single-radio hardware limit), so BAND only applies when Wi-Fi is disconnected.
+#   While your Wi-Fi is connected, the hotspot normally uses the same channel as your Wi-Fi
+#   (single-radio hardware limit), so BAND only applies when Wi-Fi is disconnected, or when the
+#   Wi-Fi channel forbids a hotspot and the Wi-Fi Direct fallback picks another channel.
 BAND=auto
 
 # Security: wpa2 | wpa3 | wpa2-wpa3 | open

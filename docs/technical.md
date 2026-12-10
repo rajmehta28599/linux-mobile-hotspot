@@ -68,7 +68,8 @@ automatically when you save while the hotspot is running.
 | `DNS` | `8.8.8.8,1.1.1.1` | DNS servers announced to clients (DHCP option 6) |
 
 Credentials are stored in plain text in the settings file and in the generated
-`~/.config/wifi-hotspot/run/hostapd.conf`, both with mode 600 inside a mode 700 directory. `.gitignore`
+`/run/wifi-hotspot/hostapd.conf`, both with mode 600 (the settings file inside a mode 700 directory, the
+configuration owned by root). `.gitignore`
 excludes both, so a settings file inside a clone is not committed by accident.
 
 ## Channel and band selection
@@ -79,7 +80,7 @@ With `#channels <= 1`, the AP must operate on the client's channel:
 |---|---|
 | Associated, 2.4 GHz | Same channel (`hw_mode=g`, 802.11n) |
 | Associated, 5 GHz, channel permits initiating radiation | Same channel (`hw_mode=a`, 802.11n/ac) |
-| Associated, 5 GHz, `no IR` or DFS channel | Refuses to start; associate the client on 2.4 GHz |
+| Associated, 5 GHz, `no IR` or DFS channel | Wi-Fi Direct group owner on another channel (see below); otherwise refuses to start |
 | Not associated | `BAND=2.4` or `auto`: channel 6. `BAND=5`: first permitted of 149, 153, 157, 161, 36, 40, 44, 48 |
 
 `BAND` is ignored while the client is associated; a warning is printed if it conflicts with the upstream band.
@@ -93,6 +94,21 @@ beaconing, which the tools report as *interrupted*. Pinning the upstream connect
 nmcli connection modify "<connection name>" 802-11-wireless.band bg   # bg = 2.4 GHz, a = 5 GHz
 nmcli connection up "<connection name>"
 ```
+
+### Wi-Fi Direct fallback
+
+Plain AP interfaces are limited to the client's channel (`#channels <= 1`), and hostapd refuses channels flagged
+`no IR`. Many cards, including `iwlwifi`, also offer a combination with a P2P group owner and
+`#channels <= 2`. When the client channel forbids an AP and such a combination exists, `start` asks the system
+wpa_supplicant (the instance NetworkManager runs, over `/run/wpa_supplicant/p2p-dev-<wifi>`) for a persistent
+P2P group with the configured SSID and the WPA2 PSK derived from the password (PBKDF2, computed with Python
+so the password stays off command lines), on the first permitted channel of
+149, 153, 157, 161, 6, 1, 11 (`BAND=2.4`: 6, 1, 11). The group interface (`p2p-<wifi>-N`) then gets the
+same address, DHCP and NAT setup as `ap0`. Legacy clients join it as a normal WPA2 network; the SSID needs no
+`DIRECT-` prefix. NetworkManager removes P2P groups it did not create, so `start` writes
+`/run/NetworkManager/conf.d/90-wifi-hotspot.conf` (`unmanaged-devices=interface-name:p2p-<wifi>-*`) and
+`stop` deletes it again (being under `/run`, it also disappears on reboot). The radio time-shares the two channels, which reduces throughput. In this mode,
+`wpa3` and `wpa2-wpa3` fall back to WPA2.
 
 ## Security modes
 
@@ -121,11 +137,11 @@ sudo udevadm control --reload
 sudo iw dev wlo1 interface add ap0 type __ap addr <laa-mac>
 
 sudo ip addr add 192.168.50.1/24 dev ap0
-sudo hostapd -B -P run/hostapd.pid run/hostapd.conf      # channel = upstream channel
+sudo hostapd -B -P /run/wifi-hotspot/hostapd.pid /run/wifi-hotspot/hostapd.conf   # channel = upstream channel
 
 sudo dnsmasq --conf-file=/dev/null --interface=ap0 --bind-interfaces --except-interface=lo \
   --listen-address=192.168.50.1 --dhcp-range=192.168.50.10,192.168.50.100,12h \
-  --dhcp-option=6,8.8.8.8,1.1.1.1 --pid-file=run/dnsmasq.pid
+  --dhcp-option=6,8.8.8.8,1.1.1.1 --pid-file=/run/wifi-hotspot/dnsmasq.pid
 
 sudo sysctl -w net.ipv4.ip_forward=1
 sudo iptables -t nat -I POSTROUTING -s 192.168.50.0/24 -o wlo1 -j MASQUERADE
@@ -145,15 +161,24 @@ out; `ap0` remains, and the next `start` cleans it up.
 
 `stop` signals hostapd and dnsmasq through their pid files and also matches the process name
 (`pkill -F <pidfile> -x <name>`): dnsmasq drops its privileges to `nobody` and cannot delete its pid file from
-the mode 700 run directory, so the recorded PID may meanwhile belong to an unrelated process. It then removes
+the root-owned run directory, so the recorded PID may meanwhile belong to an unrelated process. It then removes
 the firewall rules, deletes `ap0` and removes the runtime state.
 
 ## Privileges and running without a terminal
 
-The CLI runs as a regular user and uses `sudo` for each privileged step. When standard input is not a
-terminal and `SUDO_ASKPASS` is set, it uses `sudo -A`. The desktop app and the toggle set `SUDO_ASKPASS` to
-`wifi-hotspot-gui`, which then shows a password dialog (`wifi-hotspot-gui --askpass`). Both `start` and `stop`
-authenticate once at the beginning, so cancelling the dialog does not trigger further prompts.
+`start` and `stop` re-run the installed script as root: `sudo /usr/local/bin/wifi-hotspot _priv start|stop`.
+The unprivileged part sources the settings file, validates the values and writes them to the root part's
+standard input as `KEY=value` lines. The root part never reads files the user can edit; it parses those lines
+literally and validates them again (SSID without control characters, printable ASCII password, interface
+names, IPv4 subnet and DNS), so the values cannot inject lines into the generated configurations or extra
+command arguments. Runtime files live in the root-owned `/run/wifi-hotspot` (`hostapd.conf` mode 600, `state`
+and the lease file world-readable for the app and the toggle).
+
+`install.sh` installs `/etc/sudoers.d/wifi-hotspot`, which allows exactly these two commands for the installing
+user without a password (checked with `visudo -c` first). `--ask-password` skips or removes the rule. Without
+the rule, the CLI authenticates once with `sudo -v` (or `sudo -A -v` without a terminal when `SUDO_ASKPASS`
+is set; the desktop app and the toggle set it to `wifi-hotspot-gui`, which shows a password dialog), so
+cancelling the dialog does not trigger further prompts.
 
 ## Desktop app
 
@@ -198,8 +223,10 @@ position if that fails).
 | `/usr/local/share/applications/wifi-hotspot-gui.desktop` | Application menu entry |
 | `~/.local/share/gnome-shell/extensions/wifi-hotspot@linux-mobile-hotspot/` | Quick Settings toggle |
 | `~/.config/wifi-hotspot/settings` | Settings |
-| `~/.config/wifi-hotspot/run/` | Runtime files: `hostapd.conf`, pid files, DHCP leases, state |
+| `/run/wifi-hotspot/` | Runtime files: `hostapd.conf`, pid files, DHCP leases, state |
 | `/etc/udev/rules.d/90-wifi-hotspot-unmanaged.rules` | Keeps NetworkManager away from `ap0` |
+| `/etc/sudoers.d/wifi-hotspot` | Start / stop without a password (unless installed with `--ask-password`) |
+| `/run/NetworkManager/conf.d/90-wifi-hotspot.conf` | Only while a Wi-Fi Direct hotspot runs |
 
 ## Tested configurations
 
@@ -218,9 +245,16 @@ Verified on this configuration:
 - The toggle in the Ubuntu session of GNOME Shell 50.1: loading and placement after the Wi-Fi toggle. Its
   menu, password check, start / stop / restart, interrupted state and lock / unlock handling were also
   exercised against simulated hotspot state.
+- Version 1.1.0, kernel 7.0.0-44: laptop Wi-Fi on 5 GHz channel 36 (`no IR`), hotspot started without a
+  terminal and without a password as Wi-Fi Direct group owner on channel 149 (80 MHz, WPA2); a phone joined,
+  received a DHCP lease and had internet access while the laptop stayed connected; `stop` removed the group
+  interface, the NetworkManager drop-in, the firewall rules and the wpa_supplicant network entries. A killed
+  dnsmasq is reported as interrupted, and `stop` works with an invalid settings file.
 
 Not yet verified:
 
-- Connected devices listed in the desktop app and the toggle with real clients (this release)
+- Connected devices listed in the toggle with real clients
+- Version 1.1.0 on the regular hostapd path (Wi-Fi on a channel that allows an AP): only the Wi-Fi Direct path
+  was exercised after the move to a root-run `_priv` part and `/run/wifi-hotspot`
 - `wpa3` and `wpa2-wpa3`, firewalld, SELinux, distributions other than Ubuntu, GNOME Shell 45 to 49
 - Dependency installation through dnf, pacman and zypper

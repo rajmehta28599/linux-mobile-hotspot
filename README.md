@@ -128,9 +128,11 @@ Use whichever you prefer:
 | Desktop app | Open **Wi-Fi Hotspot** and click **Start** |
 | Terminal | `wifi-hotspot start` |
 
-You are asked for your login password each time (in a dialog, or in the terminal for `wifi-hotspot start`),
-because creating a hotspot needs administrator rights. Turning it off works the same way: click the toggle
-again, click **Stop**, or run `wifi-hotspot stop`.
+Creating a hotspot needs administrator rights. The installer adds a rule that lets your user run only the
+hotspot's start and stop steps without a password, so you are not asked for one. If you prefer to be asked
+each time (in a dialog, or in the terminal), install with `./install.sh --gnome --ask-password` (or `--gui` /
+no option, plus `--ask-password`). Turning it off works the same way: click the toggle again, click **Stop**,
+or run `wifi-hotspot stop`.
 
 ### Step 7: Connect your devices
 
@@ -145,7 +147,8 @@ example `ssh pi@192.168.50.23`.
 ## Tips for a reliable hotspot
 
 **Keep the laptop's Wi-Fi on one band.** A single Wi-Fi card can only use one channel at a time, so the
-hotspot always uses the same channel as your Wi-Fi connection. If your router moves the laptop between
+hotspot normally uses the same channel as your Wi-Fi connection (except in the Wi-Fi Direct mode described
+under Troubleshooting). If your router moves the laptop between
 2.4 GHz and 5 GHz, the hotspot is interrupted and has to be restarted. To prevent that, fix the connection to
 one band. 2.4 GHz is the most reliable choice and every device supports it:
 
@@ -207,8 +210,15 @@ If the laptop is connected on 5 GHz, the hotspot is on 5 GHz too, which some old
 laptop's Wi-Fi to 2.4 GHz as described in the tips above. If you chose `SECURITY=wpa3`, older devices may need
 `wpa2` or `wpa2-wpa3` instead.
 
+**"using Wi-Fi Direct on channel N".**
+Regulatory rules forbid a normal hotspot on the channel your Wi-Fi uses (common on 5 GHz with Intel cards), so
+the hotspot runs as a Wi-Fi Direct group owner on an allowed channel instead. Devices see and join it like any
+other network. The card then switches between two channels, so the hotspot is slower; connecting the laptop's
+Wi-Fi on 2.4 GHz avoids that.
+
 **"Hotspot not allowed on channel N".**
-Regulatory rules forbid starting a hotspot on that channel. Connect the laptop's Wi-Fi on 2.4 GHz and try again.
+Regulatory rules forbid starting a hotspot on that channel and the card cannot use the Wi-Fi Direct fallback.
+Connect the laptop's Wi-Fi on 2.4 GHz and try again.
 
 **Devices connect but have no internet.**
 Run `wifi-hotspot status` to confirm the laptop is online. Then check that IP forwarding is enabled
@@ -219,7 +229,8 @@ The command-line tool was started without a terminal. Start the hotspot from the
 or run the command in a terminal.
 
 **"hostapd failed".**
-Run `sudo hostapd -d ~/.config/wifi-hotspot/run/hostapd.conf` to see the detailed reason.
+Stop the hotspot, then run `wifi-hotspot start` in a terminal and note the error. The generated configuration
+is `/run/wifi-hotspot/hostapd.conf`; `sudo hostapd -d /run/wifi-hotspot/hostapd.conf` shows the detailed reason.
 
 If you are stuck, please open an issue and include the output of `wifi-hotspot check`, your distribution and
 your Wi-Fi card model.

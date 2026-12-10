@@ -270,11 +270,15 @@ Verified on this configuration:
   interface, hostapd or dnsmasq process was left behind. The laptop stayed online throughout. During
   development, a build whose wide configuration hostapd rejected fell back to 20 MHz as intended. The desktop
   app and the toggle showed the running hotspot. No client device was connected during these runs.
+- Version 1.2.0 with a client: a phone joined the 80 MHz hotspot, received a DHCP lease and transferred data
+  through it while the laptop stayed online. Link rate to the phone 780 Mbit/s (VHT-MCS 8, 80 MHz, 2 spatial
+  streams, short GI) at -50 dBm, where 20 MHz allows at most 173 Mbit/s. The desktop app listed the phone with
+  its address and link rate.
 
 Not yet verified:
 
 - Connected devices listed in the toggle with real clients
-- Version 1.2.0 with a client at 40 or 80 MHz (throughput was not measured), and on 2.4 GHz
+- Version 1.2.0 throughput (only the link rate was observed), a client at 40 MHz, and 2.4 GHz
 - The 1.2.0 fallback note, and the case where hostapd starts but never beacons
 - Version 1.2.0 on the Wi-Fi Direct path (its polling interval changed); firewall rule removal after the 1.2.0
   runs (inspecting iptables needs root)

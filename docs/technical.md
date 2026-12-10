@@ -267,14 +267,15 @@ Verified on this configuration:
 - Version 1.2.0, kernel 7.0.0-48, regular hostapd path: laptop Wi-Fi on 5 GHz channel 36 at 80 MHz, hotspot on
   the same 80 MHz block (WPA2). 15 cycles of start / restart / stop / stop without a failure: start 0.84 s on
   average (1.1.0: 4.0 s), restart 0.97 s, stop 0.24 s (1.1.0: 0.7 s); every start reached 80 MHz, and no
-  interface, hostapd or dnsmasq process was left behind. The laptop stayed online throughout. The 20 MHz
-  fallback ran when hostapd rejected the wide configuration. The desktop app and the toggle showed the
-  running hotspot. No client device was connected during these runs.
+  interface, hostapd or dnsmasq process was left behind. The laptop stayed online throughout. During
+  development, a build whose wide configuration hostapd rejected fell back to 20 MHz as intended. The desktop
+  app and the toggle showed the running hotspot. No client device was connected during these runs.
 
 Not yet verified:
 
 - Connected devices listed in the toggle with real clients
 - Version 1.2.0 with a client at 40 or 80 MHz (throughput was not measured), and on 2.4 GHz
+- The 1.2.0 fallback note, and the case where hostapd starts but never beacons
 - Version 1.2.0 on the Wi-Fi Direct path (its polling interval changed); firewall rule removal after the 1.2.0
   runs (inspecting iptables needs root)
 - `wpa3` and `wpa2-wpa3`, firewalld, SELinux, distributions other than Ubuntu, GNOME Shell 45 to 49

@@ -14,7 +14,7 @@ and your phone, tablet, second laptop or development board connects to it.
 - **Command-line tool** for terminals, scripts and headless machines.
 - **Built-in compatibility check** that tells you in seconds whether your Wi-Fi card can do this.
 - WPA2, WPA3 or mixed security, on 2.4 GHz or 5 GHz. On 5 GHz the hotspot uses the same channel width as
-  your Wi-Fi connection (up to 80 MHz), so connected devices get full speed.
+  your Wi-Fi connection (up to 80 MHz) instead of 20 MHz.
 
 Typical uses: getting a phone or tablet online through your laptop, giving a Raspberry Pi or Jetson board
 internet access while you work on it over SSH, or connecting devices that cannot open a Wi-Fi sign-in page
@@ -296,7 +296,7 @@ For the details (channel selection, security settings, firewall rules, every set
 ## Contributing
 
 Bug reports, test reports from other distributions and Wi-Fi cards, and pull requests are welcome. When
-reporting a problem, please include the output of `wifi-hotspot check`.
+reporting a problem, please include the output of `wifi-hotspot check`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

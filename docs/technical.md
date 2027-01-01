@@ -6,17 +6,18 @@ and everyday use, see the [README](../README.md).
 ## Architecture
 
 The tool runs a Wi-Fi access point (AP) and a Wi-Fi client connection concurrently on one wireless NIC and
-shares the client uplink with AP clients via NAT.
+shares the laptop's internet connection (Wi-Fi, or Ethernet or any other interface that carries the default
+route) with AP clients via NAT.
 
 ```
 upstream AP  <-- wlo1 (managed) --[ phy0 ]-- ap0 (AP) -->  clients
                         same channel, single radio
-            ap0: 192.168.50.1/24, DHCP .10-.100, NAT -> wlo1
+            ap0: 192.168.50.1/24, DHCP .10-.100, NAT -> default route (wlo1, eno1, ...)
 ```
 
 The NetworkManager hotspot used by GNOME and KDE (`802-11-wireless.mode ap`) reuses the client interface and
 therefore drops the upstream connection. This tool instead adds a virtual `__ap` interface on the same `phy`,
-drives it with `hostapd`, serves DHCP with `dnsmasq`, and masquerades through the client interface. The Mobile
+drives it with `hostapd`, serves DHCP with `dnsmasq`, and masquerades through whichever interface the laptop routes the traffic to. The Mobile
 hotspot feature of Windows uses the same concept: a virtual AP adapter on the same radio.
 
 | Component | Description |
@@ -158,14 +159,19 @@ sudo dnsmasq --conf-file=/dev/null --interface=ap0 --bind-interfaces --except-in
   --dhcp-option=6,8.8.8.8,1.1.1.1 --pid-file=/run/wifi-hotspot/dnsmasq.pid
 
 sudo sysctl -w net.ipv4.ip_forward=1
-sudo iptables -t nat -I POSTROUTING -s 192.168.50.0/24 -o wlo1 -j MASQUERADE
-sudo iptables -I FORWARD -i ap0 -o wlo1 -j ACCEPT
-sudo iptables -I FORWARD -i wlo1 -o ap0 -m state --state RELATED,ESTABLISHED -j ACCEPT
+# The rules name only ap0, so traffic follows the laptop's routing (Wi-Fi, Ethernet, a VPN, ...),
+# also when the uplink changes while the hotspot runs.
+sudo iptables -t nat -I POSTROUTING -s 192.168.50.0/24 ! -o ap0 -j MASQUERADE
+sudo iptables -I FORWARD -i ap0 -j ACCEPT
+sudo iptables -I FORWARD -o ap0 -m state --state RELATED,ESTABLISHED -j ACCEPT
 sudo iptables -I INPUT -i ap0 -j ACCEPT
 ```
 
 Firewall rules are inserted idempotently (`-C` before `-I`) and removed again by `stop`. When firewalld is
-active, `ap0` is added to the `trusted` zone and masquerading is enabled on the upstream interface's zone.
+active, `ap0` is added to the `trusted` zone and masquerading is enabled on the zones of the Wi-Fi interface and of the interface with the default route at
+start. Because forwarding from `ap0` is not limited to one uplink, hotspot clients can also reach the other
+networks the laptop is connected to (for example the Ethernet LAN); `stop` also removes the rules of versions
+up to 1.2.0, which named the Wi-Fi interface.
 `net.ipv4.ip_forward` stays enabled after `stop`.
 
 hostapd and dnsmasq are started from the user's session. They therefore normally end when the user logs
@@ -274,6 +280,10 @@ Verified on this configuration:
   through it while the laptop stayed online. Link rate to the phone 780 Mbit/s (VHT-MCS 8, 80 MHz, 2 spatial
   streams, short GI) at -50 dBm, where 20 MHz allows at most 173 Mbit/s. The desktop app listed the phone with
   its address and link rate.
+- Version 1.3.0, kernel 7.0.0-56, Wi-Fi on 5 GHz channel 40 at 80 MHz: 15 start / restart / stop cycles without
+  a failure (start 0.69 s, restart 0.83 s, stop 0.20 s on average). While on, `iptables-save` showed exactly the
+  four rules above, one copy each after a restart; after the cycles no hotspot rule was left. A phone received a
+  lease and used the internet through the Wi-Fi uplink, at a link rate of 780 / 867 Mbit/s (80 MHz).
 
 Not yet verified:
 
@@ -282,5 +292,6 @@ Not yet verified:
 - The 1.2.0 fallback note, and the case where hostapd starts but never beacons
 - Version 1.2.0 on the Wi-Fi Direct path (its polling interval changed); firewall rule removal after the 1.2.0
   runs (inspecting iptables needs root)
+- Version 1.3.0 with Ethernet as the uplink (the Ethernet port of the test laptop had no stable link)
 - `wpa3` and `wpa2-wpa3`, firewalld, SELinux, distributions other than Ubuntu, GNOME Shell 45 to 49
 - Dependency installation through dnf, pacman and zypper

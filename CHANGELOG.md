@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org/).
 
+## [1.3.0] - 2027-01-01
+
+### Fixed
+- The hotspot shared internet only through the Wi-Fi interface. When Ethernet (or another connection) carried
+  the default route, hotspot clients had no internet. The firewall rules now name only the hotspot interface,
+  so traffic follows the laptop's routing, also when the uplink changes while the hotspot runs. `stop` also
+  removes the rules of earlier versions.
+
+### Changed
+- `start` and `status` show the connection that is shared (`Internet via`).
+
 ## [1.2.0] - 2026-12-10
 
 ### Changed
@@ -35,6 +46,7 @@ All notable changes to this project are documented here. The format follows
 
 Initial release: command-line tool, GTK 4 desktop app and GNOME Shell Quick Settings toggle.
 
+[1.3.0]: https://github.com/rajmehta28599/linux-mobile-hotspot/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/rajmehta28599/linux-mobile-hotspot/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/rajmehta28599/linux-mobile-hotspot/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/rajmehta28599/linux-mobile-hotspot/releases/tag/v1.0.0

@@ -223,7 +223,8 @@ Regulatory rules forbid starting a hotspot on that channel and the card cannot u
 Connect the laptop's Wi-Fi on 2.4 GHz and try again.
 
 **Devices connect but have no internet.**
-Run `wifi-hotspot status` to confirm the laptop is online. Then check that IP forwarding is enabled
+Run `wifi-hotspot status` to confirm the laptop is online; its `Internet via` line shows which connection the
+hotspot shares. Then check that IP forwarding is enabled
 (`sysctl net.ipv4.ip_forward` should print `1`) and that no other firewall blocks forwarded traffic.
 
 **"sudo: a terminal is required to authenticate".**
@@ -242,7 +243,8 @@ your Wi-Fi card model.
 Most Wi-Fi cards can act as a client and as an access point at the same time, as long as both use the same
 channel. Linux exposes this as a second, virtual network interface on the same card. Linux Mobile Hotspot
 creates that interface, runs an access point on it with `hostapd`, hands out addresses with `dnsmasq`, and
-forwards the hotspot traffic through your existing Wi-Fi connection.
+forwards the hotspot traffic through the laptop's internet connection: the Wi-Fi, or Ethernet when a cable is
+plugged in.
 
 ```
  Router ))) wlo1 (Wi-Fi client) ── one Wi-Fi card ── ap0 (hotspot) ((( your devices

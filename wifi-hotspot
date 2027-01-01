@@ -6,7 +6,7 @@
 # https://github.com/rajmehta28599/linux-mobile-hotspot   License: MIT
 set -euo pipefail
 
-VERSION=1.2.0
+VERSION=1.3.0
 SELF_INSTALLED=/usr/local/bin/wifi-hotspot
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/wifi-hotspot"
 SETTINGS="$CONF_DIR/settings"
@@ -44,6 +44,8 @@ detect_wifi() {
   [ -n "$WIFI_IFACE" ] && { echo "$WIFI_IFACE"; return; }
   iw dev 2>/dev/null | awk -v ap="$AP_IFACE" '/Interface/{i=$2} /type managed/ && i!=ap {print i; exit}'
 }
+# Interface that currently carries the default route (what hotspot traffic is shared through), or empty.
+uplink() { ip -4 route show default 2>/dev/null | awk '{for(n=1;n<NF;n++) if($n=="dev"){print $(n+1); exit}}'; }
 phy_of()   { iw dev "$1" info 2>/dev/null | awk '/wiphy/{print "phy"$2; exit}'; }
 channel_of() { iw dev "$1" info 2>/dev/null | awk '/channel/{print $2; exit}'; }
 freq_of_channel() { if [ "$1" -le 14 ]; then echo $(( 2407 + 5 * $1 )); else echo $(( 5000 + 5 * $1 )); fi; }
@@ -387,7 +389,8 @@ priv_start() {
   chmod 644 "$RUN_DIR/state"
 
   local band="2.4 GHz"; [ "$mode" = a ] && band="5 GHz"
-  echo "${G}Hotspot '$SSID' is ON${N} - $band, channel $ch, security $sec, sharing internet from $wifi."
+  local via; via=$(uplink)
+  echo "${G}Hotspot '$SSID' is ON${N} - $band, channel $ch, security $sec, sharing internet from ${via:-no connection yet}."
 }
 
 hostapd_gone() { ! pgrep -F "$RUN_DIR/hostapd.pid" -x hostapd >/dev/null 2>&1; }
@@ -452,23 +455,34 @@ go_start() {
 # Undo a half-started Wi-Fi Direct group (there is no state file yet).
 go_fail() { GO_FAILED=1 priv_stop quiet; die "$1"; }
 
-# iptables rules (+ firewalld zone if active). $1 = add|del, $2 = upstream iface
+# iptables rules (+ firewalld zones if active). $1 = add|del, $2 = Wi-Fi interface (may be empty for del).
+# The rules name only the hotspot interface, not the uplink: traffic leaves through whatever interface the
+# laptop routes it to (Wi-Fi, Ethernet, USB tethering, a VPN), also when the uplink changes while it runs.
 fw() {
-  local op=$1 up=$2 a
+  local op=$1 up=${2:-} a i z
   ipt() { # ipt <table> <chain> <rule...> : idempotent add / delete
     local t=$1 c=$2; shift 2
     if [ "$op" = add ]; then iptables -t "$t" -C "$c" "$@" 2>/dev/null || iptables -t "$t" -I "$c" "$@"
     else while iptables -t "$t" -D "$c" "$@" 2>/dev/null; do :; done; fi
   }
-  ipt nat POSTROUTING -s "$SUBNET.0/24" -o "$up" -j MASQUERADE
-  ipt filter FORWARD -i "$AP_IFACE" -o "$up" -j ACCEPT
-  ipt filter FORWARD -i "$up" -o "$AP_IFACE" -m state --state RELATED,ESTABLISHED -j ACCEPT
+  ipt nat POSTROUTING -s "$SUBNET.0/24" ! -o "$AP_IFACE" -j MASQUERADE
+  ipt filter FORWARD -i "$AP_IFACE" -j ACCEPT
+  ipt filter FORWARD -o "$AP_IFACE" -m state --state RELATED,ESTABLISHED -j ACCEPT
   ipt filter INPUT -i "$AP_IFACE" -j ACCEPT
+  if [ "$op" = del ] && [ -n "$up" ]; then   # rules of versions up to 1.2.0, which named the Wi-Fi interface
+    ipt nat POSTROUTING -s "$SUBNET.0/24" -o "$up" -j MASQUERADE
+    ipt filter FORWARD -i "$AP_IFACE" -o "$up" -j ACCEPT
+    ipt filter FORWARD -i "$up" -o "$AP_IFACE" -m state --state RELATED,ESTABLISHED -j ACCEPT
+  fi
   if systemctl is-active --quiet firewalld 2>/dev/null; then
     a=$([ "$op" = add ] && echo add || echo remove)
     firewall-cmd -q --zone=trusted --"$a"-interface="$AP_IFACE" 2>/dev/null || true
-    local z; z=$(firewall-cmd --get-zone-of-interface="$up" 2>/dev/null || echo public)
-    [ "$op" = add ] && firewall-cmd -q --zone="$z" --add-masquerade 2>/dev/null || true
+    if [ "$op" = add ]; then   # masquerade in the zones of the Wi-Fi and of the current default route
+      for i in $up $(ip -4 route show default 2>/dev/null | awk '{for(n=1;n<NF;n++) if($n=="dev") print $(n+1)}' | sort -u); do
+        z=$(firewall-cmd --get-zone-of-interface="$i" 2>/dev/null || echo public)
+        firewall-cmd -q --zone="$z" --add-masquerade 2>/dev/null || true
+      done
+    fi
   fi
 }
 
@@ -487,7 +501,7 @@ priv_stop() {
   up=$(state_get WIFI_IFACE); [[ "$up" =~ $re_if ]] || up=$(detect_wifi)
   mode=$(state_get MODE); net=$(state_get GO_NET)
   [ -n "${GO_FAILED:-}" ] && { mode=p2p-go; net=$GO_NET; ap=$AP_IFACE; }
-  [ -n "$up" ] && AP_IFACE=$ap fw del "$up"
+  AP_IFACE=$ap fw del "$up"
 
   if [ -n "$up" ] && [ -S "/run/wpa_supplicant/p2p-dev-$up" ]; then
     [ "$mode" = p2p-go ] && [ -e "/sys/class/net/$ap" ] && wpa_cli -i "p2p-dev-$up" p2p_group_remove "$ap" >/dev/null 2>&1 || true
@@ -529,6 +543,7 @@ cmd_status() {
   fi
   local wifi; wifi=$(detect_wifi)
   [ -n "$wifi" ] && echo "  Wi-Fi ($wifi): $(iw dev "$wifi" link | awk -F': ' '/SSID/{print "connected to "$2; f=1} END{if(!f) print "not connected"}')"
+  local via; via=$(uplink); echo "  Internet via: ${via:-none (no default route)}"
 }
 
 usage() {
